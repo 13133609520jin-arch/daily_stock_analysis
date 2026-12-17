@@ -1063,6 +1063,15 @@ def _all_stock_targets_succeeded(
         return False
 
 
+def _missing_stock_codes(
+    stock_codes: Optional[List[str]],
+    results: List[Any],
+) -> List[str]:
+    """Requested codes that produced no result (order preserved)."""
+    produced = {str(getattr(result, "code", "")) for result in (results or [])}
+    return [str(code) for code in (stock_codes or []) if str(code) not in produced]
+
+
 def run_full_analysis(
     config: Config,
     args: argparse.Namespace,
@@ -1284,6 +1293,74 @@ def run_full_analysis(
                 current_time=analysis_reference_time,
                 analysis_targets=analysis_targets,
             )
+
+            # Hard coverage gate: a partial report (e.g. 3 of 4 holdings,
+            # one silently dropped on per-stock timeout/data failure) must
+            # never be saved/committed as a successful daily report.
+            # Retry the missing codes once; if still incomplete, remove the
+            # partial report file and fail the run.
+            if not getattr(args, "dry_run", False) and stock_codes:
+                missing_codes = _missing_stock_codes(stock_codes, results)
+                if missing_codes:
+                    logger.warning(
+                        "Incomplete stock coverage %s; retrying missing codes once: %s",
+                        f"{len(results)}/{len(stock_codes)}", missing_codes,
+                    )
+                    retry_targets = None
+                    if analysis_targets is not None:
+                        by_code = dict(zip([str(c) for c in stock_codes], analysis_targets))
+                        retry_targets = [by_code[c] for c in missing_codes if c in by_code]
+                        if len(retry_targets) != len(missing_codes):
+                            retry_targets = None
+                    retry_results = pipeline.run(
+                        stock_codes=missing_codes,
+                        dry_run=False,
+                        send_notification=False,
+                        merge_notification=True,
+                        current_time=analysis_reference_time,
+                        analysis_targets=retry_targets,
+                    )
+                    seen = {str(getattr(r, "code", "")) for r in results}
+                    results = results + [
+                        r for r in retry_results
+                        if str(getattr(r, "code", "")) not in seen
+                    ]
+                    missing_codes = _missing_stock_codes(stock_codes, results)
+                    if not missing_codes:
+                        # Retry run saved a subset-only report; regenerate
+                        # the aggregate from the merged full result set.
+                        content = pipeline.notifier.generate_aggregate_report(
+                            results, getattr(config, 'report_type', 'simple'),
+                        )
+                        saved = pipeline.notifier.save_report_to_file(content)
+                        if saved:
+                            pipeline._last_local_report_path = str(saved)
+                            pipeline._last_local_report_error = None
+                        logger.info(
+                            "Coverage recovered after retry: %d/%d",
+                            len(results), len(stock_codes),
+                        )
+                if missing_codes:
+                    _LAST_ANALYSIS_FAILURE_REASON = "incomplete_stock_coverage"
+                    partial_path = getattr(pipeline, "_last_local_report_path", None)
+                    if partial_path:
+                        try:
+                            os.remove(partial_path)
+                            logger.error(
+                                "Removed partial report %s (missing %s)",
+                                partial_path, missing_codes,
+                            )
+                        except OSError as exc:
+                            logger.error(
+                                "Failed to remove partial report %s: %s",
+                                partial_path, exc,
+                            )
+                    logger.error(
+                        "Incomplete stock coverage after retry: missing %s; "
+                        "failing run instead of publishing a partial report.",
+                        missing_codes,
+                    )
+                    return _return_with_auto_backtest(False)
 
         if should_use_daily_market_context and not market_context_summary:
             (
@@ -2406,6 +2483,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "no_report",
                         "empty_stock_list",
                         "report_save_failed",
+                        "incomplete_stock_coverage",
                     }:
                         return 1
         else:
