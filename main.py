@@ -1502,6 +1502,31 @@ def run_full_analysis(
                 save_error,
             )
             deferred_failure_result = False
+
+        # SEC watch (EdgarTools): append an INTC SEC section to the saved
+        # report file. Fail-open: sec_watch returns "" on any error and
+        # this block never raises, so the daily report is unaffected.
+        try:
+            _report_path = getattr(pipeline, "_last_local_report_path", None)
+            if (
+                expected_stock_report
+                and results
+                and _report_path
+                and any(str(code).upper() == "INTC" for code in (stock_codes or []))
+            ):
+                from sec_watch import sec_section
+
+                _sec = sec_section("INTC")
+                if _sec:
+                    with open(_report_path, "r", encoding="utf-8") as _fh:
+                        _existing = _fh.read()
+                    if "SEC 动向" not in _existing:
+                        with open(_report_path, "a", encoding="utf-8") as _fh:
+                            _fh.write("\n\n---\n\n" + _sec + "\n")
+                        logger.info("Appended SEC watch section (INTC) to %s", _report_path)
+        except Exception as _sec_err:  # never block the daily report
+            logger.warning("SEC watch section skipped: %s", _sec_err)
+
         expected_market_report = (
             not getattr(args, "dry_run", False)
             and should_run_market_review
